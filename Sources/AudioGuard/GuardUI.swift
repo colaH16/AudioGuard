@@ -1,9 +1,10 @@
 import AppKit
 import Darwin
 import GuardCore
+import ServiceManagement
 
 @MainActor
-final class GuardUI: NSObject {
+final class GuardUI: NSObject, NSMenuDelegate {
     var onPause: ((Bool) -> Void)?
     var onCancel: (() -> Void)?
     var onDiagnostic: ((Bool) -> Void)?
@@ -44,6 +45,14 @@ final class GuardUI: NSObject {
     private var connectionError = ""
     private var sessionInactive = false
     private var screenLocked = false
+    private lazy var login = LoginItem(
+        read: { LoginItem.state(for: SMAppService.mainApp.status) },
+        register: { try SMAppService.mainApp.register() },
+        unregister: { try await SMAppService.mainApp.unregister() }
+    )
+    private lazy var loginItem = makeItem("로그인 시 실행", #selector(toggleLogin))
+    private lazy var loginSettings = makeItem("로그인 항목 설정 열기…", #selector(openLoginSettings))
+    private let loginError = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     private lazy var pauseItem = makeItem("자동 복구 일시 중지", #selector(togglePause))
     private lazy var cancelItem = makeItem("이번 장애의 복구 취소", #selector(cancel))
     private lazy var diagnosticItem = makeItem("재시작 전 진단 수집", #selector(toggleDiagnostic))
@@ -75,10 +84,15 @@ final class GuardUI: NSObject {
         versionItem.isEnabled = false
 
         menu.autoenablesItems = false
+        menu.delegate = self
+        loginError.isEnabled = false
+        loginError.isHidden = true
+        loginSettings.isHidden = true
         [statusLine, helperLine, errorLine, guidanceLine, .separator(), pauseItem, cancelItem, detectionItem,
          diagnosticItem, .separator(), makeItem("진단 기록 보기", #selector(showDiagnostics)),
          makeItem("ChatGPT 대화 연결 설정…", #selector(setConversation)), .separator(),
-         installItem, uninstallItem, .separator(), versionItem, makeItem("AudioGuard 종료", #selector(quit))]
+         loginItem, loginSettings, loginError, installItem, uninstallItem, .separator(),
+         versionItem, makeItem("AudioGuard 종료", #selector(quit))]
             .forEach(menu.addItem)
         statusItem.menu = menu
 
@@ -203,6 +217,37 @@ final class GuardUI: NSObject {
         let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
         item.target = self
         return item
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        guard menu === self.menu else { return }
+        login.refresh()
+        updateLoginItems()
+    }
+
+    private func updateLoginItems() {
+        let pending = login.state == .approval
+        loginItem.title = pending ? "로그인 시 실행 승인 대기 · 등록 취소" : "로그인 시 실행"
+        loginItem.state = pending ? .mixed : (login.state == .on ? .on : .off)
+        loginItem.isEnabled = !login.busy && login.state != .unavailable
+        loginSettings.isHidden = !pending && login.state != .unavailable && login.error == nil
+        loginError.title = login.error ?? (login.state == .unavailable ? "로그인 항목을 확인할 수 없어요." : "")
+        loginError.isHidden = loginError.title.isEmpty
+    }
+
+    @objc private func openLoginSettings() {
+        SMAppService.openSystemSettingsLoginItems()
+    }
+
+    @objc private func toggleLogin() {
+        guard !login.busy && loginItem.isEnabled else { return }
+        loginItem.isEnabled = false
+        Task { @MainActor in
+            await login.toggle()
+            updateLoginItems()
+            if let error = login.error { alert(error) }
+            else if login.state == .approval { alert("시스템 설정의 로그인 항목에서 AudioGuard를 허용해 주세요.") }
+        }
     }
 
     @objc private func togglePause() { onPause?(!paused) }
