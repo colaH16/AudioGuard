@@ -1,0 +1,410 @@
+import AppKit
+import Darwin
+import GuardCore
+
+@MainActor
+final class GuardUI: NSObject {
+    var onPause: ((Bool) -> Void)?
+    var onCancel: (() -> Void)?
+    var onDiagnostic: ((Bool) -> Void)?
+    var onAutomatic: ((Bool) -> Void)?
+    var onInstall: (() -> Void)?
+    var onUninstall: (() -> Void)?
+    var onQuit: (() -> Void)?
+
+    private let defaults = UserDefaults.standard
+    private let threadKey = "AudioGuard.codexThreadID"
+    private let pendingKey = "AudioGuard.unacknowledgedRecoveryDate"
+    private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+    private let menu = NSMenu()
+    private let statusLine = NSMenuItem(title: "감시를 시작하는 중", action: nil, keyEquivalent: "")
+    private let errorLine = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    private let guidanceLine = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    private let panel = NSPanel(
+        contentRect: .zero,
+        styleMask: [.borderless, .nonactivatingPanel],
+        backing: .buffered,
+        defer: true
+    )
+
+    private let alertPanel = NSPanel(
+        contentRect: .zero,
+        styleMask: [.borderless, .nonactivatingPanel],
+        backing: .buffered,
+        defer: true
+    )
+    private var activeAlert: UUID?
+
+    private var paused = false
+    private var diagnostic = true
+    private var automatic = true
+    private var pendingGeneration = UUID()
+    private var openingConversation = false
+    private var connectionError = ""
+    private var sessionInactive = false
+    private var screenLocked = false
+    private lazy var pauseItem = makeItem("자동 복구 일시 중지", #selector(togglePause))
+    private lazy var cancelItem = makeItem("이번 장애의 복구 취소", #selector(cancel))
+    private lazy var diagnosticItem = makeItem("재시작 전 진단 수집", #selector(toggleDiagnostic))
+    private lazy var detectionItem = makeItem("감지 전용", #selector(toggleDetectionOnly))
+    private lazy var installItem = makeItem("자동 복구 도우미 설치…", #selector(install))
+    private lazy var uninstallItem = makeItem("자동 복구 도우미 제거…", #selector(uninstall))
+
+    override init() {
+        super.init()
+        // LSUIElement apps need the standard responder-chain actions too.
+        let mainMenu = NSMenu()
+        let edit = NSMenu(title: "편집")
+        for (title, selector, key) in [
+            ("잘라내기", #selector(NSText.cut(_:)), "x"),
+            ("복사", #selector(NSText.copy(_:)), "c"),
+            ("붙여넣기", #selector(NSText.paste(_:)), "v"),
+            ("전체 선택", #selector(NSText.selectAll(_:)), "a")
+        ] {
+            edit.addItem(withTitle: title, action: selector, keyEquivalent: key)
+        }
+        let entry = NSMenuItem(title: "편집", action: nil, keyEquivalent: "")
+        entry.submenu = edit
+        mainMenu.addItem(entry)
+        NSApp.mainMenu = mainMenu
+        menu.autoenablesItems = false
+        [statusLine, errorLine, guidanceLine, .separator(), pauseItem, cancelItem, detectionItem,
+         diagnosticItem, .separator(), makeItem("진단 기록 보기", #selector(showDiagnostics)),
+         makeItem("ChatGPT 대화 연결 설정…", #selector(setConversation)), .separator(),
+         installItem, uninstallItem, .separator(), makeItem("AudioGuard 종료", #selector(quit))]
+            .forEach(menu.addItem)
+        statusItem.menu = menu
+
+        panel.isFloatingPanel = true
+        panel.becomesKeyOnlyIfNeeded = true
+        panel.hidesOnDeactivate = false
+        panel.level = .floating
+        panel.animationBehavior = .none
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+        panel.isMovableByWindowBackground = false
+        panel.backgroundColor = .windowBackgroundColor
+        panel.hasShadow = true
+        panel.title = "AudioGuard"
+        alertPanel.isFloatingPanel = true
+        alertPanel.becomesKeyOnlyIfNeeded = true
+        alertPanel.hidesOnDeactivate = false
+        alertPanel.level = .floating
+        alertPanel.collectionBehavior = panel.collectionBehavior
+        alertPanel.animationBehavior = .none
+        alertPanel.hasShadow = true
+        alertPanel.ignoresMouseEvents = true
+        alertPanel.title = "AudioGuard"
+
+        let workspaceCenter = NSWorkspace.shared.notificationCenter
+        workspaceCenter.addObserver(self, selector: #selector(sessionBecameActive),
+                                    name: NSWorkspace.sessionDidBecomeActiveNotification, object: nil)
+        workspaceCenter.addObserver(self, selector: #selector(sessionResignedActive),
+                                    name: NSWorkspace.sessionDidResignActiveNotification, object: nil)
+        let distributedCenter = DistributedNotificationCenter.default()
+        distributedCenter.addObserver(self, selector: #selector(didLock),
+                                      name: NSNotification.Name("com.apple.screenIsLocked"), object: nil)
+        distributedCenter.addObserver(self, selector: #selector(didUnlock),
+                                      name: NSNotification.Name("com.apple.screenIsUnlocked"), object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(displayPending),
+                                               name: NSApplication.didChangeScreenParametersNotification,
+                                               object: nil)
+        update(status: statusLine.title, paused: false, diagnostic: true,
+               automatic: true, installed: false, canCancel: false)
+        displayPending()
+    }
+
+    func update(status: String, paused: Bool, diagnostic: Bool, automatic: Bool,
+                installed: Bool, canCancel: Bool, canManage: Bool = false) {
+        self.paused = paused
+        self.diagnostic = diagnostic
+        self.automatic = automatic
+        statusLine.title = status
+        pauseItem.state = paused ? .on : .off
+        diagnosticItem.state = diagnostic ? .on : .off
+        detectionItem.state = automatic ? .off : .on
+        cancelItem.isEnabled = canCancel
+        installItem.isHidden = installed || !canManage
+        detectionItem.isEnabled = installed && canManage
+        diagnosticItem.isEnabled = installed && canManage
+        pauseItem.isEnabled = installed && canManage
+        uninstallItem.isHidden = !installed || !canManage
+        refreshStatusIcon()
+    }
+
+    func presentRecovery(failed: Bool = false) {
+        defaults.set(failed, forKey: "AudioGuard.signalFailed")
+        pendingGeneration = UUID()
+        defaults.set(Date(), forKey: pendingKey)
+        displayPending()
+    }
+
+    func alert(_ text: String) {
+        guard let screen = activeScreen else { return }
+        let visible = screen.visibleFrame
+        let width = min(360, visible.width - 32)
+        let label = NSTextField(wrappingLabelWithString: text)
+        label.font = .systemFont(ofSize: 14, weight: .medium)
+        label.preferredMaxLayoutWidth = width - 40
+        label.translatesAutoresizingMaskIntoConstraints = false
+        let content = NSView()
+        content.addSubview(label)
+        NSLayoutConstraint.activate([
+            label.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 20),
+            label.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -20),
+            label.centerYAnchor.constraint(equalTo: content.centerYAnchor)
+        ])
+        let height = max(64, label.fittingSize.height + 32)
+        alertPanel.setFrame(NSRect(x: visible.maxX - width - 16, y: visible.maxY - height - 16,
+                                   width: width, height: height), display: false)
+        alertPanel.contentView = content
+        alertPanel.orderFrontRegardless()
+
+        let token = UUID()
+        activeAlert = token
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in
+            guard let self, self.activeAlert == token else { return }
+            self.alertPanel.orderOut(nil)
+            self.activeAlert = nil
+        }
+    }
+
+    func showError(_ text: String) {
+        errorLine.title = text
+        refreshStatusIcon()
+    }
+
+    private var threadID: UUID? {
+        defaults.string(forKey: threadKey).flatMap(UUID.init(uuidString:))
+    }
+
+    private func refreshStatusIcon() {
+        errorLine.isHidden = errorLine.title.isEmpty
+        guidanceLine.isHidden = guidanceLine.title.isEmpty
+        let hasError = !errorLine.isHidden || statusLine.title.contains("실패")
+        let symbol = hasError ? "exclamationmark.triangle" : paused ? "pause.circle" : "waveform.path"
+        statusItem.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "AudioGuard")
+        statusItem.button?.toolTip = "AudioGuard · \(statusLine.title)"
+    }
+
+    private func makeItem(_ title: String, _ action: Selector) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
+        item.target = self
+        return item
+    }
+
+    @objc private func togglePause() { onPause?(!paused) }
+    @objc private func cancel() { onCancel?() }
+    @objc private func toggleDiagnostic() { onDiagnostic?(!diagnostic) }
+    @objc private func toggleDetectionOnly() { onAutomatic?(!automatic) }
+    @objc private func quit() { onQuit?() }
+
+    @objc private func install() {
+        let alert = NSAlert()
+        alert.messageText = "자동 복구 도우미를 설치할까요?"
+        alert.informativeText = "관리자 인증과 정상 응답 확인이 끝나면 자동 복구가 켜져요. 복구 중에는 통화나 녹음이 끊길 수 있어요."
+        alert.addButton(withTitle: "설치")
+        alert.addButton(withTitle: "취소")
+        if alert.runModal() == .alertFirstButtonReturn { onInstall?() }
+    }
+
+    @objc private func uninstall() {
+        let alert = NSAlert()
+        alert.messageText = "자동 복구 도우미를 제거할까요?"
+        alert.informativeText = "제거가 끝나면 AudioGuard 감시가 중단돼요."
+        alert.addButton(withTitle: "제거")
+        alert.addButton(withTitle: "취소")
+        if alert.runModal() == .alertFirstButtonReturn { onUninstall?() }
+    }
+
+    @objc private func showDiagnostics() {
+        let directory = URL(fileURLWithPath: "/Library/Application Support/AudioGuard/Diagnostics", isDirectory: true)
+            .appendingPathComponent(String(getuid()), isDirectory: true)
+        if !NSWorkspace.shared.open(directory) {
+            guidanceLine.title = "이 계정의 진단 폴더를 열 수 없어요."
+            refreshStatusIcon()
+        } else {
+            guidanceLine.title = ""
+            refreshStatusIcon()
+        }
+    }
+
+    @objc private func setConversation() {
+        NSApp.activate()
+        let alert = NSAlert()
+        alert.messageText = "ChatGPT 대화 연결 설정"
+        alert.informativeText = "기존 대화의 codex://threads/ 링크를 붙여넣어 주세요."
+        let input = NSTextField(frame: NSRect(x: 0, y: 0, width: 350, height: 26))
+        input.placeholderString = "codex://threads/<UUID>"
+        if let threadID, let url = ConversationLink.canonicalURL(for: threadID) {
+            input.stringValue = url.absoluteString
+        }
+        alert.accessoryView = input
+        alert.window.initialFirstResponder = input
+        alert.addButton(withTitle: "저장")
+        alert.addButton(withTitle: "취소")
+        alert.addButton(withTitle: "연결 해제")
+        while true {
+            switch alert.runModal() {
+            case .alertFirstButtonReturn:
+                guard let id = ConversationLink.parse(input.stringValue) else {
+                    alert.informativeText = "codex://threads/ 뒤에 UUID만 있는 주소를 입력해 주세요."
+                    continue
+                }
+                defaults.set(id.uuidString, forKey: threadKey)
+            case .alertThirdButtonReturn:
+                defaults.removeObject(forKey: threadKey)
+            default:
+                return
+            }
+            connectionError = ""
+            displayPending()
+            return
+        }
+    }
+
+    @objc private func sessionBecameActive() {
+        sessionInactive = false
+        displayPending()
+    }
+
+    @objc private func sessionResignedActive() {
+        sessionInactive = true
+        panel.orderOut(nil)
+        alertPanel.orderOut(nil)
+    }
+
+    @objc private func didLock() {
+        screenLocked = true
+        panel.orderOut(nil)
+        alertPanel.orderOut(nil)
+    }
+
+    @objc private func didUnlock() {
+        screenLocked = false
+        displayPending()
+    }
+
+    private var activeScreen: NSScreen? {
+        guard !sessionInactive, !screenLocked,
+              let session = CGSessionCopyCurrentDictionary() as? [String: Any],
+              session[kCGSessionOnConsoleKey as String] as? Bool == true,
+              session["CGSSessionScreenIsLocked"] as? Bool != true,
+              (session[kCGSessionUserIDKey as String] as? NSNumber)?.uint32Value == getuid()
+        else { return nil }
+        let cursor = NSEvent.mouseLocation
+        return NSScreen.screens.first(where: { $0.frame.contains(cursor) }) ?? NSScreen.main
+    }
+
+    @objc private func displayPending() {
+        guard let date = defaults.object(forKey: pendingKey) as? Date else { return }
+        guard Date().timeIntervalSince(date) < 7 * 24 * 60 * 60 else {
+            acknowledge()
+            return
+        }
+        guard let screen = activeScreen else {
+            panel.orderOut(nil)
+            return
+        }
+        let visible = screen.visibleFrame
+        let width = visible.width / sqrt(2)
+        let height = visible.height / sqrt(2)
+        panel.setFrame(NSRect(x: visible.midX - width / 2, y: visible.midY - height / 2,
+                              width: width, height: height), display: false)
+        buildPanelContent()
+        if !panel.isVisible { panel.orderFrontRegardless() }
+    }
+
+    private func buildPanelContent() {
+        let content = NSView()
+        let icon = NSImageView()
+        icon.image = NSImage(systemSymbolName: "waveform.path", accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: 40, weight: .medium))
+        icon.contentTintColor = .controlAccentColor
+        let title = NSTextField(labelWithString: defaults.bool(forKey: "AudioGuard.signalFailed") ? "오디오 재시작 요청에 실패했어요" : "오디오 자동 복구를 실행했어요")
+        title.font = .systemFont(ofSize: 28, weight: .semibold)
+        let confirmation = makeButton("확인", #selector(acknowledge))
+        confirmation.bezelStyle = .rounded
+
+        let contentStack = NSStackView(views: [icon, title])
+        contentStack.orientation = .vertical
+        contentStack.alignment = .centerX
+        contentStack.spacing = 20
+        if threadID != nil {
+            let conversation = makeButton("chatgpt에 요청 보내기!", #selector(openConversation))
+            conversation.isEnabled = !openingConversation
+            let buttons = NSStackView(views: [conversation, confirmation])
+            buttons.spacing = 12
+            contentStack.addArrangedSubview(buttons)
+            let hint = NSTextField(labelWithString: "대화만 열려요. 요청은 직접 보내 주세요.")
+            hint.textColor = .secondaryLabelColor
+            contentStack.addArrangedSubview(hint)
+            if !connectionError.isEmpty {
+                let error = NSTextField(wrappingLabelWithString: connectionError)
+                error.alignment = .center
+                error.textColor = .systemRed
+                error.preferredMaxLayoutWidth = 360
+                contentStack.addArrangedSubview(error)
+            }
+        } else {
+            contentStack.addArrangedSubview(confirmation)
+        }
+        contentStack.translatesAutoresizingMaskIntoConstraints = false
+        content.addSubview(contentStack)
+        NSLayoutConstraint.activate([
+            contentStack.centerXAnchor.constraint(equalTo: content.centerXAnchor),
+            contentStack.centerYAnchor.constraint(equalTo: content.centerYAnchor),
+            contentStack.leadingAnchor.constraint(greaterThanOrEqualTo: content.leadingAnchor, constant: 20),
+            contentStack.trailingAnchor.constraint(lessThanOrEqualTo: content.trailingAnchor, constant: -20)
+        ])
+        panel.contentView = content
+    }
+
+    private func makeButton(_ title: String, _ action: Selector) -> NSButton {
+        let button = NSButton(title: title, target: self, action: action)
+        button.controlSize = .large
+        button.bezelStyle = .rounded
+        return button
+    }
+
+    @objc private func acknowledge() {
+        pendingGeneration = UUID()
+        defaults.removeObject(forKey: pendingKey)
+        connectionError = ""
+        panel.orderOut(nil)
+    }
+
+    @objc private func openConversation() {
+        guard !openingConversation, let threadID,
+              defaults.object(forKey: pendingKey) is Date,
+              let url = ConversationLink.canonicalURL(for: threadID) else { return }
+        let workspace = NSWorkspace.shared
+        guard let app = workspace.urlForApplication(withBundleIdentifier: "com.openai.codex") else {
+            connectionFailed()
+            return
+        }
+        openingConversation = true
+        let generation = pendingGeneration
+        displayPending()
+        workspace.open([url], withApplicationAt: app, configuration: .init()) { [weak self] application, error in
+            let accepted = application != nil && error == nil
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.openingConversation = false
+                guard self.pendingGeneration == generation else {
+                    self.displayPending()
+                    return
+                }
+                if accepted {
+                    self.acknowledge()
+                } else {
+                    self.connectionFailed()
+                }
+            }
+        }
+    }
+
+    private func connectionFailed() {
+        connectionError = "대화를 열 수 없어요. 메뉴 막대의 대화 연결 설정을 확인한 뒤 다시 시도해 주세요."
+        displayPending()
+    }
+}
