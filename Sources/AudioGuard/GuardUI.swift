@@ -291,13 +291,13 @@ final class GuardUI: NSObject, NSMenuDelegate {
         NSApp.activate()
         let alert = NSAlert()
         alert.messageText = "ChatGPT 대화 연결 설정"
-        alert.informativeText = "기존 대화의 codex://threads/ 링크를 붙여넣어 주세요."
-        let input = NSTextField(frame: NSRect(x: 0, y: 0, width: 350, height: 26))
-        input.placeholderString = "codex://threads/<UUID>"
+        alert.informativeText = "기존 대화 링크를 입력하세요. 테스트는 대화만 열고 설정을 저장하지 않아요."
+        let settings = ConversationSettingsView()
+        let input = settings.input
         if let threadID, let url = ConversationLink.canonicalURL(for: threadID) {
             input.stringValue = url.absoluteString
         }
-        alert.accessoryView = input
+        alert.accessoryView = settings
         alert.window.initialFirstResponder = input
         alert.addButton(withTitle: "저장")
         alert.addButton(withTitle: "취소")
@@ -434,30 +434,21 @@ final class GuardUI: NSObject, NSMenuDelegate {
 
     @objc private func openConversation() {
         guard !openingConversation, let threadID,
-              defaults.object(forKey: pendingKey) is Date,
-              let url = ConversationLink.canonicalURL(for: threadID) else { return }
-        let workspace = NSWorkspace.shared
-        guard let app = workspace.urlForApplication(withBundleIdentifier: "com.openai.codex") else {
-            connectionFailed()
-            return
-        }
+              defaults.object(forKey: pendingKey) is Date else { return }
         openingConversation = true
         let generation = pendingGeneration
         displayPending()
-        workspace.open([url], withApplicationAt: app, configuration: .init()) { [weak self] application, error in
-            let accepted = application != nil && error == nil
-            DispatchQueue.main.async {
-                guard let self else { return }
-                self.openingConversation = false
-                guard self.pendingGeneration == generation else {
-                    self.displayPending()
-                    return
-                }
-                if accepted {
-                    self.acknowledge()
-                } else {
-                    self.connectionFailed()
-                }
+        openThread(threadID) { [weak self] accepted in
+            guard let self else { return }
+            self.openingConversation = false
+            guard self.pendingGeneration == generation else {
+                self.displayPending()
+                return
+            }
+            if accepted {
+                self.acknowledge()
+            } else {
+                self.connectionFailed()
             }
         }
     }
@@ -465,5 +456,79 @@ final class GuardUI: NSObject, NSMenuDelegate {
     private func connectionFailed() {
         connectionError = "대화를 열 수 없어요. 메뉴 막대의 대화 연결 설정을 확인한 뒤 다시 시도해 주세요."
         displayPending()
+    }
+}
+
+/// Both actions target the same app. Only the incident handler acknowledges a recovery.
+@MainActor
+private func openThread(_ id: UUID, completion: @escaping @MainActor (Bool) -> Void) {
+    let workspace = NSWorkspace.shared
+    guard let url = ConversationLink.canonicalURL(for: id),
+          let app = workspace.urlForApplication(withBundleIdentifier: "com.openai.codex") else {
+        completion(false)
+        return
+    }
+    workspace.open([url], withApplicationAt: app, configuration: .init()) { application, error in
+        let accepted = application != nil && error == nil
+        // The settings alert runs its own modal event loop.
+        RunLoop.main.perform(inModes: [.modalPanel, .default]) {
+            MainActor.assumeIsolated { completion(accepted) }
+        }
+    }
+}
+
+@MainActor
+private final class ConversationSettingsView: NSView, NSTextFieldDelegate {
+    let input = NSTextField()
+    private let test = ConversationTest()
+    private let button = NSButton(title: "연결 테스트", target: nil, action: nil)
+    private let result = NSTextField(wrappingLabelWithString: "")
+
+    init() {
+        super.init(frame: NSRect(x: 0, y: 0, width: 380, height: 76))
+        input.frame = NSRect(x: 0, y: 50, width: 380, height: 26)
+        input.placeholderString = "codex://threads/<UUID>"
+        input.delegate = self
+        addSubview(input)
+
+        // An accessory button leaves the modal open and preserves the draft.
+        button.target = self
+        button.action = #selector(testConnection)
+        button.sizeToFit()
+        button.setFrameOrigin(NSPoint(x: 0, y: 6))
+        addSubview(button)
+
+        let left = button.frame.maxX + 8
+        result.frame = NSRect(x: left, y: 0, width: bounds.width - left, height: 40)
+        result.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        addSubview(result)
+        test.onChange = { [weak self] in self?.refresh() }
+        refresh()
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    func controlTextDidChange(_ notification: Notification) {
+        test.inputChanged()
+    }
+
+    @objc private func testConnection() {
+        test.start(input.stringValue, open: openThread)
+    }
+
+    private func refresh() {
+        button.isEnabled = test.state != .opening
+        result.textColor = .secondaryLabelColor
+        switch test.state {
+        case .idle: result.stringValue = "메시지나 진단 기록은 보내지 않아요."
+        case .opening: result.stringValue = "대화 열기를 요청하고 있어요…"
+        case .accepted: result.stringValue = "열기를 요청했어요. 원하는 대화가 열렸는지 확인해 주세요."
+        case .invalid:
+            result.textColor = .systemRed
+            result.stringValue = "codex://threads/로 시작하는 대화 링크를 확인해 주세요."
+        case .failed:
+            result.textColor = .systemRed
+            result.stringValue = "대화를 열 수 없어요. 앱 설치와 링크를 확인한 뒤 다시 시도해 주세요."
+        }
     }
 }

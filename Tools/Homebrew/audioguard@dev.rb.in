@@ -1,5 +1,5 @@
 cask "audioguard@dev" do
-  version "0.1.0,3"
+  version "0.1.0,4"
   sha256 "__NOTARIZED_ZIP_SHA256__"
 
   url "https://github.com/colaH16/AudioGuard/releases/download/v#{version.csv.first}-dev.#{version.csv.second}/AudioGuard-#{version.csv.first}-dev.#{version.csv.second}-arm64.zip"
