@@ -50,9 +50,9 @@ trap 'exit 143' TERM
 stage_dir="$(mktemp -d "$scratch_dir/.bundle.XXXXXXXX")"
 staged_app="$stage_dir/AudioGuard.app"
 contents="$staged_app/Contents"
-mkdir -p -- "$contents/MacOS" "$contents/Library/LaunchDaemons"
+mkdir -p -- "$contents/MacOS"
 
-for executable in AudioGuard GuardService GuardProbe; do
+for executable in AudioGuard GuardService GuardProbe GuardInstaller; do
     /usr/bin/install -m 755 "$bin_dir/$executable" "$contents/MacOS/$executable"
     # Remove the compiler's local source and build paths before re-signing.
     /usr/bin/strip -S "$contents/MacOS/$executable"
@@ -63,20 +63,24 @@ for executable in AudioGuard GuardService GuardProbe; do
     fi
 done
 /usr/bin/install -m 644 Resources/Info.plist "$contents/Info.plist"
-daemon_plist=app.cola16.AudioGuard.service.plist
-/usr/bin/install -m 644 "Resources/$daemon_plist" "$contents/Library/LaunchDaemons/$daemon_plist"
 
 /usr/bin/xattr -dr com.apple.FinderInfo "$staged_app"
 /usr/bin/xattr -dr com.apple.ResourceFork "$staged_app"
 identity="${CODE_SIGN_IDENTITY:--}"
 /usr/bin/codesign --force --sign "$identity" --options runtime \
-    --identifier app.cola16.AudioGuard.service "$contents/MacOS/GuardService"
+    --identifier app.cola16.AudioGuard.recovery "$contents/MacOS/GuardService"
 /usr/bin/codesign --force --sign "$identity" --options runtime \
     --identifier app.cola16.AudioGuard.probe "$contents/MacOS/GuardProbe"
-/usr/bin/codesign --force --sign "$identity" --options runtime "$staged_app"
-for helper in GuardService GuardProbe; do
+/usr/bin/codesign --force --sign "$identity" --options runtime \
+    --identifier app.cola16.AudioGuard.installer "$contents/MacOS/GuardInstaller"
+# Seal the exact set of signed components. An app update can change these
+# without changing or authorizing the installed recovery service.
+for helper in GuardService GuardProbe GuardInstaller; do
+    digest="$(/usr/bin/shasum -a 256 "$contents/MacOS/$helper")"
+    /usr/bin/plutil -insert "${helper}SHA256" -string "${digest%% *}" "$contents/Info.plist"
     /usr/bin/codesign --verify --strict "$contents/MacOS/$helper"
 done
+/usr/bin/codesign --force --sign "$identity" --options runtime "$staged_app"
 /usr/bin/codesign --verify --deep --strict "$staged_app"
 
 /usr/bin/ditto -c -k --keepParent --norsrc "$staged_app" "$stage_dir/AudioGuard.zip"

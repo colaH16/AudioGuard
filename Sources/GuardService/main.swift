@@ -1,32 +1,58 @@
 import Foundation
 import GuardCore
-import Security
+import Darwin
 
-/// Refuse to execute child code out of a movable development tree or an
-/// ad-hoc signed bundle. This gate is independent of the XPC peer check.
+/// This gate is independent of the XPC peer check. Check each component from
+/// its already opened parent so a symlink at any ancestor cannot be traversed.
 enum Installation {
-    static let bin = "/Applications/AudioGuard.app/Contents/MacOS"
     static func trusted() -> Bool {
         guard getuid() == 0, geteuid() == 0,
-              URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL.path == bin + "/GuardService",
-              Bridge.probe.path == bin + "/GuardProbe",
-              let rule = Bridge.requirement(for: Bridge.client + ".probe") else { return false }
-        for path in ["/Applications/AudioGuard.app", "/Applications/AudioGuard.app/Contents", bin, bin + "/GuardService", bin + "/GuardProbe"] {
-            var st = stat()
-            let normalized = URL(fileURLWithPath: path).standardizedFileURL.path
-            let fd = open(normalized, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
-            guard fd >= 0 else { return false }
-            defer { close(fd) }
-            guard fstat(fd, &st) == 0, st.st_uid == 0, st.st_mode & 0o022 == 0,
-                  st.st_mode & S_IFMT == (path.hasPrefix(bin + "/") ? S_IFREG : S_IFDIR),
-                  (try? IncidentStore.requireSafeAncestorACL(fd)) != nil else { return false }
+              runningPath() == HelperLayout.servicePath,
+              Bridge.probe.path == HelperLayout.probePath,
+              trustedFile(HelperLayout.plist, executable: false),
+              trustedFile(HelperLayout.servicePath, executable: true),
+              trustedFile(HelperLayout.probePath, executable: true) else { return false }
+        return HelperLayout.verified(HelperLayout.servicePath, identifier: Bridge.service)
+            && HelperLayout.verified(HelperLayout.probePath, identifier: Bridge.probeIdentifier)
+    }
+
+    private static func runningPath() -> String? {
+        var path = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+        let count = path.withUnsafeMutableBytes { buffer in
+            proc_pidpath(getpid(), buffer.baseAddress, UInt32(buffer.count))
         }
-        var code: SecStaticCode?
-        var requirement: SecRequirement?
-        guard SecRequirementCreateWithString(rule as CFString, [], &requirement) == errSecSuccess,
-              let requirement, SecStaticCodeCreateWithPath(Bridge.probe as CFURL, [], &code) == errSecSuccess,
-              let code else { return false }
-        return SecStaticCodeCheckValidity(code, [], requirement) == errSecSuccess
+        guard count > 0, path.contains(0) else { return nil }
+        return String(validatingUTF8: path)
+    }
+
+    private static func trustedFile(_ path: String, executable: Bool) -> Bool {
+        let components = path.split(separator: "/")
+        var fd = open("/", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        guard safe(fd, directory: true, executable: false) else { return false }
+
+        for (index, name) in components.enumerated() {
+            let directory = index < components.count - 1
+            let flags = O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK | (directory ? O_DIRECTORY : 0)
+            let next = openat(fd, String(name), flags)
+            guard next >= 0 else { return false }
+            close(fd)
+            fd = next
+            guard safe(fd, directory: directory, executable: !directory && executable) else { return false }
+        }
+        return true
+    }
+
+    private static func safe(_ fd: Int32, directory: Bool, executable: Bool) -> Bool {
+        var info = stat()
+        guard fstat(fd, &info) == 0,
+              info.st_uid == 0, info.st_mode & 0o022 == 0,
+              info.st_mode & S_IFMT == (directory ? S_IFDIR : S_IFREG),
+              directory || (info.st_nlink == 1 && info.st_mode & 0o7000 == 0),
+              !executable || (info.st_mode & 0o100 != 0),
+              (try? IncidentStore.requireSafeAncestorACL(fd)) != nil else { return false }
+        return true
     }
 }
 

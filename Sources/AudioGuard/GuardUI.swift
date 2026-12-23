@@ -17,6 +17,7 @@ final class GuardUI: NSObject {
     private let pendingKey = "AudioGuard.unacknowledgedRecoveryDate"
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private let menu = NSMenu()
+    private let helperLine = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     private let statusLine = NSMenuItem(title: "감시를 시작하는 중", action: nil, keyEquivalent: "")
     private let errorLine = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     private let guidanceLine = NSMenuItem(title: "", action: nil, keyEquivalent: "")
@@ -68,7 +69,7 @@ final class GuardUI: NSObject {
         mainMenu.addItem(entry)
         NSApp.mainMenu = mainMenu
         menu.autoenablesItems = false
-        [statusLine, errorLine, guidanceLine, .separator(), pauseItem, cancelItem, detectionItem,
+        [statusLine, helperLine, errorLine, guidanceLine, .separator(), pauseItem, cancelItem, detectionItem,
          diagnosticItem, .separator(), makeItem("진단 기록 보기", #selector(showDiagnostics)),
          makeItem("ChatGPT 대화 연결 설정…", #selector(setConversation)), .separator(),
          installItem, uninstallItem, .separator(), makeItem("AudioGuard 종료", #selector(quit))]
@@ -114,20 +115,26 @@ final class GuardUI: NSObject {
     }
 
     func update(status: String, paused: Bool, diagnostic: Bool, automatic: Bool,
-                installed: Bool, canCancel: Bool, canManage: Bool = false) {
+                installed: Bool, canCancel: Bool, canManage: Bool = false,
+                helperStatus: String = "", managing: Bool = false) {
         self.paused = paused
         self.diagnostic = diagnostic
         self.automatic = automatic
         statusLine.title = status
+        helperLine.title = helperStatus
+        helperLine.isHidden = helperStatus.isEmpty
         pauseItem.state = paused ? .on : .off
         diagnosticItem.state = diagnostic ? .on : .off
-        detectionItem.state = automatic ? .off : .on
+        detectionItem.state = installed && canManage && automatic ? .off : .on
         cancelItem.isEnabled = canCancel
-        installItem.isHidden = installed || !canManage
-        detectionItem.isEnabled = installed && canManage
-        diagnosticItem.isEnabled = installed && canManage
-        pauseItem.isEnabled = installed && canManage
+        installItem.title = installed ? "자동 복구 도우미 업데이트…" : "자동 복구 도우미 설치…"
+        installItem.isHidden = !canManage
+        installItem.isEnabled = !managing
+        detectionItem.isEnabled = installed && canManage && !managing
+        diagnosticItem.isEnabled = installed && canManage && !managing
+        pauseItem.isEnabled = installed && canManage && !managing
         uninstallItem.isHidden = !installed || !canManage
+        uninstallItem.isEnabled = !managing
         refreshStatusIcon()
     }
 
@@ -200,9 +207,10 @@ final class GuardUI: NSObject {
 
     @objc private func install() {
         let alert = NSAlert()
-        alert.messageText = "자동 복구 도우미를 설치할까요?"
-        alert.informativeText = "관리자 인증과 정상 응답 확인이 끝나면 자동 복구가 켜져요. 복구 중에는 통화나 녹음이 끊길 수 있어요."
-        alert.addButton(withTitle: "설치")
+        let updating = !uninstallItem.isHidden
+        alert.messageText = updating ? "자동 복구 도우미를 업데이트할까요?" : "자동 복구 도우미를 설치할까요?"
+        alert.informativeText = "관리자 인증과 정상 응답 확인이 끝나면 설정에 따라 자동 복구가 동작해요. 복구 중에는 통화나 녹음이 끊길 수 있어요."
+        alert.addButton(withTitle: updating ? "업데이트" : "설치")
         alert.addButton(withTitle: "취소")
         if alert.runModal() == .alertFirstButtonReturn { onInstall?() }
     }
@@ -210,7 +218,7 @@ final class GuardUI: NSObject {
     @objc private func uninstall() {
         let alert = NSAlert()
         alert.messageText = "자동 복구 도우미를 제거할까요?"
-        alert.informativeText = "제거가 끝나면 AudioGuard 감시가 중단돼요."
+        alert.informativeText = "관리자 인증이 필요해요. 제거가 끝나면 AudioGuard가 종료돼요."
         alert.addButton(withTitle: "제거")
         alert.addButton(withTitle: "취소")
         if alert.runModal() == .alertFirstButtonReturn { onUninstall?() }

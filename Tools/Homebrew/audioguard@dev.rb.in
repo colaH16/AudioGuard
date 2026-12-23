@@ -1,0 +1,28 @@
+cask "audioguard@dev" do
+  version "0.1.0,2"
+  sha256 "__NOTARIZED_ZIP_SHA256__"
+
+  url "https://github.com/colaH16/AudioGuard/releases/download/v#{version.csv.first}-dev.#{version.csv.second}/AudioGuard-#{version.csv.first}-dev.#{version.csv.second}-arm64.zip"
+  name "AudioGuard Dev"
+  desc "Menu bar monitor for unresponsive Core Audio device queries"
+  homepage "https://github.com/colaH16/AudioGuard"
+
+  livecheck do
+    skip "Development builds are updated explicitly in this tap"
+  end
+
+  depends_on arch: :arm64
+  depends_on macos: :sonoma
+
+  app "AudioGuard.app", target: "~/Applications/AudioGuard.app"
+
+  uninstall quit: "app.cola16.AudioGuard"
+
+  caveats <<~EOS
+    Quit AudioGuard before upgrading. Open ~/Applications/AudioGuard.app
+    to install, update or remove the optional recovery helper with admin approval.
+    Upgrading or removing this cask does not change the system helper.
+    Before uninstalling, remove the helper in AudioGuard if no longer needed.
+    If you registered a build 1 helper, unregister it in build 1 before switching.
+  EOS
+end

@@ -1,7 +1,6 @@
 import AppKit
 import Darwin
 import GuardCore
-import ServiceManagement
 
 @MainActor
 private final class Coordinator: NSObject, NSApplicationDelegate {
@@ -13,7 +12,6 @@ private final class Coordinator: NSObject, NSApplicationDelegate {
     }
 
     private let defaults = UserDefaults.standard
-    private let manager = SMAppService.daemon(plistName: Bridge.service + ".plist")
     private let signingRequirement = Bridge.requirement(for: Bridge.service)
     private let probeQueue = DispatchQueue(label: "AudioGuard.localProbe", qos: .utility)
     private let runner = ProbeRunner()
@@ -29,10 +27,21 @@ private final class Coordinator: NSObject, NSApplicationDelegate {
     private var sleeping = false
     private var sessionInactive = false
     private var stopping = false
-    private var daemonManaged = false
+    private enum ConnectionPhase { case disconnected, negotiating, ready }
+    private enum HelperAction: String { case install, remove }
+
+    private var phase: ConnectionPhase = .disconnected
+    private var negotiationDeadline: Double = 0
+    private var hadLease = false
+    private var helperPresent = false
+    private var nextPresenceCheck: Double = 0
+    private var nextConnectionAttempt: Double = 0
+    private var retryDelay: Double = 2
+    private var helperAction: HelperAction?
+    private var helperIssue = ""
+    private var daemonManaged: Bool { phase == .ready }
     private var canCancel = false
     private var warningToken = ""
-    private var serviceStatus: SMAppService.Status = .notRegistered
     private var status = "감시를 시작하는 중"
     private var operationError = ""
     private var local = Detector()
@@ -58,8 +67,8 @@ private final class Coordinator: NSObject, NSApplicationDelegate {
         ui.onDiagnostic = { [weak self] in self?.change(Preference.diagnostic, to: $0) }
         ui.onAutomatic = { [weak self] in self?.change(Preference.automatic, to: $0) }
         ui.onCancel = { [weak self] in self?.renewGeneration() }
-        ui.onInstall = { [weak self] in self?.install() }
-        ui.onUninstall = { [weak self] in self?.uninstall() }
+        ui.onInstall = { [weak self] in self?.manageHelper(.install) }
+        ui.onUninstall = { [weak self] in self?.manageHelper(.remove) }
         ui.onQuit = { NSApp.terminate(nil) }
 
         let workspace = NSWorkspace.shared.notificationCenter
@@ -74,13 +83,13 @@ private final class Coordinator: NSObject, NSApplicationDelegate {
         timer = tick
         RunLoop.main.add(tick, forMode: .common)
         // A previous instance may have exited while its last daemon heartbeat was live.
-        nextProbe = Bridge.now + 6
+        nextProbe = Bridge.now + 8
         poll()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         stopping = true
-        suspend()
+        disconnect()
         timer?.invalidate()
         timer = nil
         if singleton >= 0 { close(singleton) }
@@ -111,8 +120,10 @@ private final class Coordinator: NSObject, NSApplicationDelegate {
     private func renewGeneration() {
         generation = UUID()
         canCancel = false
-        request = nil
-        refresh()
+        if hadLease {
+            disconnect()
+            nextConnectionAttempt = Bridge.now
+        }
         poll()
     }
 
@@ -144,7 +155,7 @@ private final class Coordinator: NSObject, NSApplicationDelegate {
         active = false
         generation = UUID()
         canCancel = false
-        suspend()
+        disconnect()
         resetLocal(grace: 30)
         status = "활성 사용자 세션을 기다리는 중"
         refresh()
@@ -157,28 +168,10 @@ private final class Coordinator: NSObject, NSApplicationDelegate {
         nextProbe = Bridge.now + grace
     }
 
-    private func suspend() {
-        request = nil
-        let proxy = connection?.remoteObjectProxyWithErrorHandler { _ in }
-        (proxy as? RecoveryService)?.suspend()
-    }
-
     @objc private func poll() {
         guard !stopping else { return }
-        serviceStatus = signingRequirement == nil ? .notRegistered : manager.status
-        let registered = serviceStatus == .enabled
-        let managed = registered && signingRequirement != nil
-        if managed != daemonManaged {
-            if daemonManaged {
-                suspend()
-                disconnect()
-                let grace = max(6, nextProbe - Bridge.now)
-                resetLocal(grace: grace)
-            }
-            daemonManaged = managed
-            generation = UUID()
-            canCancel = false
-        }
+        let now = Bridge.now
+        updateHelperPresence(at: now)
         guard !sleeping, !sessionInactive,
               PlatformState.consoleUID() == getuid(), PlatformState.isUnlocked() else {
             if active { becameInactive() }
@@ -193,6 +186,16 @@ private final class Coordinator: NSObject, NSApplicationDelegate {
             generation = UUID()
             canCancel = false
         }
+        if helperPresent, helperAction == nil, signingRequirement != nil {
+            switch phase {
+            case .disconnected:
+                if now >= nextConnectionAttempt { connect() }
+            case .negotiating:
+                if now >= negotiationDeadline { connectionLost() }
+            case .ready:
+                if request != nil, now - sentAt > 2 { connectionLost() }
+            }
+        }
         if daemonManaged {
             if localUnreaped { beginLocalProbe(reapOnly: true) }
             if !localBusy && !localUnreaped { heartbeat() }
@@ -202,15 +205,20 @@ private final class Coordinator: NSObject, NSApplicationDelegate {
         refresh()
     }
 
+    private func updateHelperPresence(at now: Double) {
+        guard now >= nextPresenceCheck else { return }
+        nextPresenceCheck = now + 2
+        let present = FileManager.default.fileExists(atPath: HelperLayout.plist)
+        guard present != helperPresent else { return }
+        helperPresent = present
+        disconnect()
+        helperIssue = ""
+        retryDelay = 2
+        nextConnectionAttempt = now
+    }
+
     private func heartbeat() {
-        if request != nil {
-            guard Bridge.now - sentAt > 2 else { return }
-            disconnect()
-            status = "자동 복구 도우미 응답을 기다리는 중"
-            canCancel = false
-        }
-        if connection == nil { connect() }
-        guard let connection, let id = connectionID else { return }
+        guard request == nil, let connection, let id = connectionID else { return }
         let token = UUID()
         let current = generation
         request = token
@@ -225,12 +233,19 @@ private final class Coordinator: NSObject, NSApplicationDelegate {
             connectionLost()
             return
         }
+        hadLease = true
         service.heartbeat(automatic: !paused && automatic, diagnostic: diagnostic, generation: current.uuidString) {
             [weak self] status, incident, warning, canCancel, verifying in
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.connectionID == id, self.request == token,
                       self.generation == current, self.active, !self.stopping else { return }
+                guard Bridge.now - self.sentAt <= 2 else {
+                    self.connectionLost()
+                    return
+                }
                 self.request = nil
+                self.retryDelay = 2
+                self.helperIssue = ""
                 self.status = status
                 self.canCancel = canCancel && self.automatic && !self.paused
                 if !incident.isEmpty, incident != self.defaults.string(forKey: Preference.incident) {
@@ -263,24 +278,60 @@ private final class Coordinator: NSObject, NSApplicationDelegate {
         connection.invalidationHandler = lost
         self.connection = connection
         connectionID = id
+        phase = .negotiating
+        negotiationDeadline = Bridge.now + 2
         connection.resume()
+
+        let proxy = connection.remoteObjectProxyWithErrorHandler { _ in lost() }
+        guard let service = proxy as? RecoveryService else {
+            connectionLost()
+            return
+        }
+        service.negotiate(version: Bridge.protocolVersion) { [weak self] compatible in
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.connectionID == id, self.phase == .negotiating,
+                      self.active, !self.stopping else { return }
+                guard Bridge.now <= self.negotiationDeadline else {
+                    self.connectionLost()
+                    return
+                }
+                guard compatible else {
+                    self.connectionLost("앱과 도우미 버전이 호환되지 않아요. 메뉴에서 도우미를 업데이트해 주세요.")
+                    return
+                }
+                self.phase = .ready
+                self.helperIssue = ""
+                self.poll()
+            }
+        }
     }
 
     private func disconnect() {
         let previous = connection
+        if hadLease {
+            let proxy = previous?.remoteObjectProxyWithErrorHandler { _ in }
+            (proxy as? RecoveryService)?.suspend()
+            // Let a last in-flight heartbeat expire and its existing probe finish before local detection.
+            resetLocal(grace: max(8, nextProbe - Bridge.now))
+        }
         connectionID = nil
         connection = nil
+        phase = .disconnected
+        hadLease = false
         request = nil
+        canCancel = false
         previous?.invalidate()
     }
 
-    private func connectionLost() {
+    private func connectionLost(
+        _ message: String = "도우미 연결 또는 서명을 확인하지 못했어요. 감지 전용으로 유지하며 다시 시도해요."
+    ) {
+        if hadLease { status = "감지 전용 · 이전 도우미 검사가 끝나기를 기다리는 중" }
         disconnect()
-        canCancel = false
-        if active && !stopping {
-            status = "자동 복구 도우미에 연결할 수 없어요. 연결을 다시 시도하는 중"
-            refresh()
-        }
+        helperIssue = message
+        nextConnectionAttempt = Bridge.now + retryDelay
+        retryDelay = min(30, retryDelay * 2)
+        refresh()
     }
 
     private func beginLocalProbe(reapOnly: Bool) {
@@ -343,64 +394,55 @@ private final class Coordinator: NSObject, NSApplicationDelegate {
         refresh()
     }
 
-    private func install() {
-        guard !stopping else { return }
-        let installedPath = "/Applications/AudioGuard.app"
-        let bundle = Bundle.main
-        guard bundle.bundleURL.standardizedFileURL.path == installedPath,
-              bundle.bundleURL.resolvingSymlinksInPath().path == installedPath,
-              bundle.bundleIdentifier == Bridge.client, signingRequirement != nil,
-              let attrs = try? FileManager.default.attributesOfItem(atPath: installedPath),
-              (attrs[.ownerAccountID] as? NSNumber)?.uint32Value == 0 else {
-            operationError = "관리자가 소유하는 서명된 앱을 응용 프로그램 폴더에 설치해야 해요."
-            refresh()
-            return
-        }
-        do {
-            try manager.register()
-            operationError = ""
-        } catch {
-            operationError = "자동 복구 도우미를 등록하지 못했어요."
-        }
-        if manager.status == .requiresApproval { operationError = "시스템 설정의 로그인 항목에서 도우미를 승인해 주세요." }
-        renewGeneration()
-    }
-
-    private func uninstall() {
-        guard signingRequirement != nil, !stopping, Bundle.main.bundleURL.standardizedFileURL.path == "/Applications/AudioGuard.app" else { return }
-        stopping = true
-        suspend()
+    private func manageHelper(_ action: HelperAction) {
+        guard signingRequirement != nil, !stopping, helperAction == nil else { return }
+        helperAction = action
+        operationError = ""
+        generation = UUID()
+        disconnect()
         canCancel = false
-        status = "자동 복구 도우미를 제거하는 중"
         refresh()
-        Task { @MainActor in
-            do {
-                try await manager.unregister()
+
+        HelperAuthorization.run(action.rawValue) { [weak self] success in
+            guard let self, !self.stopping, self.helperAction == action else { return }
+            self.helperAction = nil
+            if success && action == .remove {
                 NSApp.terminate(nil)
-            } catch {
-                stopping = false
-                operationError = "자동 복구 도우미를 제거하지 못했어요."
-                renewGeneration()
+                return
             }
+            if !success {
+                self.operationError = action == .remove
+                    ? "도우미 제거를 완료하지 못했어요. 관리자 인증과 기존 도우미 상태를 확인해 주세요."
+                    : "도우미 설치 또는 업데이트를 완료하지 못했어요. 관리자 인증과 기존 도우미 상태를 확인해 주세요."
+            }
+            self.nextPresenceCheck = 0
+            self.nextConnectionAttempt = Bridge.now
+            self.retryDelay = 2
+            self.poll()
         }
     }
 
     private func refresh() {
-        let registered = serviceStatus == .enabled || serviceStatus == .requiresApproval
-        let error: String
-        if operationError == "시스템 설정의 로그인 항목에서 도우미를 승인해 주세요.", serviceStatus == .enabled {
-            operationError = ""
-        }
-        if signingRequirement == nil {
-            error = operationError
-        } else if serviceStatus == .requiresApproval && operationError.isEmpty {
-            error = "시스템 설정의 로그인 항목에서 도우미를 승인해 주세요."
+        let helperStatus: String
+        if let helperAction {
+            helperStatus = helperAction == .remove
+                ? "자동 복구 도우미를 제거하는 중"
+                : "관리자 인증 후 자동 복구 도우미를 설정하는 중"
+        } else if signingRequirement == nil {
+            helperStatus = "앱 서명을 확인할 수 없어 감지만 해요."
+        } else if !helperPresent {
+            helperStatus = "도우미 미설치 · 자동 복구 설치에 관리자 인증이 필요해요."
+        } else if !helperIssue.isEmpty {
+            helperStatus = helperIssue
+        } else if daemonManaged {
+            helperStatus = active ? "자동 복구 도우미 연결됨" : "도우미 설치됨 · 활성 사용자 확인 대기"
         } else {
-            error = operationError
+            helperStatus = "도우미 설치됨 · 연결과 버전 확인 대기"
         }
-        ui?.showError(error)
-        ui?.update(status: status, paused: paused, diagnostic: diagnostic, automatic: automatic && registered,
-                   installed: registered, canCancel: canCancel, canManage: signingRequirement != nil && Bundle.main.bundleURL.standardizedFileURL.path == "/Applications/AudioGuard.app")
+        ui?.showError(operationError)
+        ui?.update(status: status, paused: paused, diagnostic: diagnostic, automatic: automatic,
+                   installed: helperPresent, canCancel: canCancel, canManage: signingRequirement != nil,
+                   helperStatus: helperStatus, managing: helperAction != nil)
     }
 }
 
