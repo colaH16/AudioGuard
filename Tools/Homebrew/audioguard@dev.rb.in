@@ -14,12 +14,16 @@ cask "audioguard@dev" do
   depends_on arch: :arm64
   depends_on macos: :sonoma
 
-  app "AudioGuard.app", target: "~/Applications/AudioGuard.app"
+  if appdir.to_s == "/Applications"
+    app "AudioGuard.app", target: "~/Applications/AudioGuard.app"
+  else
+    app "AudioGuard.app"
+  end
 
   uninstall quit: "app.cola16.AudioGuard"
 
   caveats <<~EOS
-    Quit AudioGuard before upgrading. Open ~/Applications/AudioGuard.app
+    Quit AudioGuard before upgrading. Open the app after upgrading
     to install, update or remove the optional recovery helper with admin approval.
     Upgrading or removing this cask does not change the system helper.
     Before uninstalling, remove the helper in AudioGuard if no longer needed.

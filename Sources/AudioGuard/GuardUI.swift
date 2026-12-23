@@ -68,11 +68,17 @@ final class GuardUI: NSObject {
         entry.submenu = edit
         mainMenu.addItem(entry)
         NSApp.mainMenu = mainMenu
+        let info = Bundle.main.infoDictionary
+        let version = info?["CFBundleShortVersionString"] as? String ?? "?"
+        let build = info?["CFBundleVersion"] as? String ?? "?"
+        let versionItem = NSMenuItem(title: "AudioGuard \(version) (\(build))", action: nil, keyEquivalent: "")
+        versionItem.isEnabled = false
+
         menu.autoenablesItems = false
         [statusLine, helperLine, errorLine, guidanceLine, .separator(), pauseItem, cancelItem, detectionItem,
          diagnosticItem, .separator(), makeItem("진단 기록 보기", #selector(showDiagnostics)),
          makeItem("ChatGPT 대화 연결 설정…", #selector(setConversation)), .separator(),
-         installItem, uninstallItem, .separator(), makeItem("AudioGuard 종료", #selector(quit))]
+         installItem, uninstallItem, .separator(), versionItem, makeItem("AudioGuard 종료", #selector(quit))]
             .forEach(menu.addItem)
         statusItem.menu = menu
 
