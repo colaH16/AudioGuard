@@ -116,6 +116,109 @@ final class IncidentStoreTests: XCTestCase {
         }
     }
 
+    func testRedactPreservesExactlyFiftyThousandLinesThenTruncates() {
+        let frame = "1 a (in CoreAudio)\n"
+        let rendered = "1 a (CoreAudio)\n"
+        let input = "1 Thread_7: synthetic\n" + String(repeating: frame, count: 49_999)
+        let full = "Thread 1\n" + String(repeating: rendered, count: 49_999)
+
+        // Non-renderable lines and anything after the trailer must not trigger truncation.
+        let ignored = "not renderable\nTotal number in stack\n" + frame
+        XCTAssertTrue(IncidentStore.redact(graph(input + ignored)) == full, "Exact line limit changed")
+
+        // The marker counts as a line: 1 thread + 49_998 frames + marker = 50_000.
+        let truncated = "Thread 1\n" + String(repeating: rendered, count: 49_998) + "[truncated]\n"
+        for extra in [frame, "1 Thread_8: synthetic\n"] {
+            XCTAssertTrue(IncidentStore.redact(graph(input + extra + frame)) == truncated, "Bad line truncation")
+        }
+    }
+
+    func testRedactPreservesExactlyEightMiBThenRemovesWholeLinesForMarker() {
+        let limit = 8 * 1_024 * 1_024
+        let symbol = String(repeating: "a", count: 200)
+        func source(_ indent: Int) -> String {
+            String(repeating: " ", count: indent * 2) + "1 \(symbol) (in CoreAudio)\n"
+        }
+        func rendered(_ indent: Int) -> String {
+            String(repeating: " ", count: indent) + "1 \(symbol) (CoreAudio)\n"
+        }
+        XCTAssertEqual(rendered(41).utf8.count, 256)
+        XCTAssertEqual(rendered(23).utf8.count, 238)
+
+        // 32_767 * 256 + 238 + two 9-byte thread lines = 8 MiB.
+        let input = String(repeating: source(41), count: 32_767) + source(23)
+            + "1 Thread_1: synthetic\n1 Thread_2: synthetic\n"
+        let kept = String(repeating: rendered(41), count: 32_767) + rendered(23)
+        let full = kept + "Thread 1\nThread 2\n"
+        XCTAssertEqual(full.utf8.count, limit)
+        XCTAssertTrue(IncidentStore.redact(graph(input)) == full, "Exact byte limit changed")
+
+        // Dropping one 9-byte line cannot fit the 12-byte marker, so both must go.
+        let expected = kept + "[truncated]\n"
+        XCTAssertLessThanOrEqual(expected.utf8.count, limit)
+        XCTAssertTrue(
+            IncidentStore.redact(graph(input + "1 Thread_3: synthetic\n")) == expected, "Bad byte truncation")
+    }
+
+    func testRedactKeepsManyThreadsAndRedactsLatePrivateFrames() throws {
+        var input = "", expected = ""
+        for index in 1...1_500 {
+            input += "1 Thread_\(index): device-secret\n  1 work (in CoreAudio)\n"
+            expected += "Thread \(index)\n 1 work (CoreAudio)\n"
+        }
+        input += "  7 hiddenDevice123456 (in CoreAudio)\n  3 localSecret (in PrivatePlugin)\n"
+        expected += " 7 <redacted> (CoreAudio)\n 3 <redacted> (other)\n"
+
+        let output = try XCTUnwrap(IncidentStore.redact(graph(input)))
+        XCTAssertTrue(output == expected, "Unexpected output beyond 2_000 lines")
+        for secret in ["device-secret", "hiddenDevice", "123456", "localSecret", "PrivatePlugin", "[truncated]"] {
+            XCTAssertFalse(output.contains(secret), "Unexpected text: \(secret)")
+        }
+    }
+
+    func testRepeatPublishKeepsRawAndTextAcrossReopenAndSecondIncident() throws {
+        try withStore { base, store in
+            let uid = geteuid()
+            let now = Date(timeIntervalSince1970: 100_000)
+            let id = try store.begin(uid: uid, now: now)
+            let raw = try writeSample(base, id: id)
+            try store.publish(id: id, uid: uid, status: "requested", count: 1, now: now)
+
+            let text = diagnostics(base, uid).appendingPathComponent(id + ".txt")
+            let originalRaw = try Data(contentsOf: raw)
+            let originalText = try Data(contentsOf: text)
+            XCTAssertEqual(originalRaw, Data(Self.sample.utf8))
+
+            let originalInode = try FileManager.default.attributesOfItem(atPath: text.path)[.systemFileNumber] as? NSNumber
+            XCTAssertNotNil(originalInode)
+            let reopened = try IncidentStore(base: base)
+            let later = now.addingTimeInterval(60)
+            try reopened.publish(id: id, uid: uid, status: "recovered", count: 2, now: later)
+            XCTAssertEqual(try Data(contentsOf: raw), originalRaw)
+            XCTAssertEqual(try Data(contentsOf: text), originalText)
+
+            let secondID = try reopened.begin(uid: uid, now: later)
+            XCTAssertNotEqual(secondID, id)
+            let secondRaw = try writeSample(base, id: secondID)
+            let laterRaw = graph("4 Thread_1: synthetic\n4 later (in CoreAudio)\n")
+            try laterRaw.write(to: secondRaw)
+            try reopened.publish(id: secondID, uid: uid, status: "recovered", count: 1, now: later)
+
+            let secondText = diagnostics(base, uid).appendingPathComponent(secondID + ".txt")
+            try reopened.prune(now: later)
+            XCTAssertEqual(try Data(contentsOf: secondRaw), laterRaw)
+            XCTAssertNotEqual(try Data(contentsOf: secondText), originalText)
+            XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: text.path)[.systemFileNumber] as? NSNumber, originalInode)
+            XCTAssertEqual(try readPublicRecord(base, uid, id)["status"] as? String, "recovered")
+            XCTAssertEqual(try Data(contentsOf: raw), originalRaw)
+            XCTAssertEqual(try Data(contentsOf: text), originalText)
+        }
+    }
+
+    private func graph(_ body: String) -> Data {
+        Data(("Call graph:\n" + body).utf8)
+    }
+
     private func withStore(_ run: (URL, IncidentStore) throws -> Void) throws {
         let tempPath = FileManager.default.temporaryDirectory.path
         let resolvedPath = try XCTUnwrap(realpath(tempPath, nil))

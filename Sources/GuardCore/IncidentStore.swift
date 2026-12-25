@@ -164,22 +164,29 @@ public final class IncidentStore {
     }
 
     /// Rebuilds the call graph from allow-listed fields only; nothing else in the sample is copied.
+    /// Output is capped at 50,000 lines and 8 MiB of UTF-8, counting every LF and the truncation footer.
     static func redact(_ data: Data) -> String? {
+        let maxLines = 50_000, maxBytes = 8 * 1024 * 1024
+        let footer = "[truncated]"
+        let footerBytes = footer.utf8.count + 1
         let frame = #/^([ +!:|]*)([0-9]+) (.+?) +\(in ([^)]+)\)/#
         let thread = #/^[ +!:|]*[0-9]+ Thread_/#
         let symbolPattern = #"\A[A-Za-z_$~+\-\[][A-Za-z0-9_$:~<>,.*&()\[\] +\-]{0,199}\z"#
-        var output: [String] = [], inGraph = false, threads = 0, frames = 0
+        var output: [String] = [], inGraph = false, threads = 0, frames = 0, bytes = 0
         String(decoding: data, as: UTF8.self).enumerateLines { line, stop in
             if line.hasPrefix("Call graph:") { inGraph = true; return }
             guard inGraph else { return }
-            if line.hasPrefix("Total number in stack") || output.count >= 2_000 {
+            if line.hasPrefix("Total number in stack") {
                 stop = true
                 return
             }
             guard line.utf8.count <= 4_096 else { return }
+            let rendered: String
+            let isFrame: Bool
             if line.prefixMatch(of: thread) != nil {
                 threads += 1
-                output.append("Thread \(threads)")
+                rendered = "Thread \(threads)"
+                isFrame = false
             } else if let match = line.prefixMatch(of: frame) {
                 let module = String(match.4), symbol = String(match.3)
                 let trusted = safeModules.contains(module) || module.range(
@@ -187,9 +194,28 @@ public final class IncidentStore {
                 let clean = trusted && symbol.range(of: symbolPattern, options: .regularExpression) != nil
                     && symbol.range(of: "[0-9]{6,}|0x", options: .regularExpression) == nil
                 let indent = String(repeating: " ", count: min(match.1.count / 2, 64))
-                output.append("\(indent)\(match.2) \(clean ? symbol : "<redacted>") (\(trusted ? module : "other"))")
-                frames += 1
+                rendered = "\(indent)\(match.2) \(clean ? symbol : "<redacted>") (\(trusted ? module : "other"))"
+                isFrame = true
+            } else {
+                return
             }
+
+            let lineBytes = rendered.utf8.count + 1
+            if output.count >= maxLines || bytes + lineBytes > maxBytes {
+                // Drop retained lines only as needed to fit the footer inside both limits.
+                while output.count >= maxLines || bytes + footerBytes > maxBytes,
+                      let removed = output.popLast() {
+                    bytes -= removed.utf8.count + 1
+                    // Frame lines start with a space or digit, never "Thread ".
+                    if !removed.hasPrefix("Thread ") { frames -= 1 }
+                }
+                output.append(footer)
+                stop = true
+                return
+            }
+            output.append(rendered)
+            bytes += lineBytes
+            if isFrame { frames += 1 }
         }
         return frames > 0 ? output.joined(separator: "\n") + "\n" : nil
     }
