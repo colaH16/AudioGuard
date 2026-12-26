@@ -15,7 +15,7 @@ final class GuardUI: NSObject, NSMenuDelegate {
 
     private let defaults = UserDefaults.standard
     private let threadKey = "AudioGuard.codexThreadID"
-    private let pendingKey = "AudioGuard.unacknowledgedRecoveryDate"
+    private let notices = NoticeStore(defaults: .standard)
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private let menu = NSMenu()
     private let helperLine = NSMenuItem(title: "", action: nil, keyEquivalent: "")
@@ -159,9 +159,26 @@ final class GuardUI: NSObject, NSMenuDelegate {
     }
 
     func presentRecovery(failed: Bool = false) {
-        defaults.set(failed, forKey: "AudioGuard.signalFailed")
+        notices.recordRecovery(failed: failed)
+        noticeChanged()
+    }
+
+    func presentTimeout() {
+        notices.recordTimeout()
+        noticeChanged()
+    }
+
+    func presentHelperWarning(token: String, status: String, automaticEnabled: Bool) {
+        switch notices.helperWarning(token: token, status: status, automaticEnabled: automaticEnabled) {
+        case .timeoutPanel: noticeChanged()
+        case .small: alert(status)
+        case .none: break
+        }
+    }
+
+    private func noticeChanged() {
         pendingGeneration = UUID()
-        defaults.set(Date(), forKey: pendingKey)
+        connectionError = ""
         displayPending()
     }
 
@@ -355,12 +372,8 @@ final class GuardUI: NSObject, NSMenuDelegate {
     }
 
     @objc private func displayPending() {
-        guard let date = defaults.object(forKey: pendingKey) as? Date else { return }
-        guard Date().timeIntervalSince(date) < 7 * 24 * 60 * 60 else {
-            acknowledge()
-            return
-        }
-        guard let screen = activeScreen else {
+        let pending = notices.pending()
+        guard !pending.isEmpty, let screen = activeScreen else {
             panel.orderOut(nil)
             return
         }
@@ -369,17 +382,25 @@ final class GuardUI: NSObject, NSMenuDelegate {
         let height = visible.height / sqrt(2)
         panel.setFrame(NSRect(x: visible.midX - width / 2, y: visible.midY - height / 2,
                               width: width, height: height), display: false)
-        buildPanelContent()
+        buildPanelContent(pending)
         if !panel.isVisible { panel.orderFrontRegardless() }
     }
 
-    private func buildPanelContent() {
+    private func buildPanelContent(_ pending: PendingNotice) {
         let content = NSView()
         let icon = NSImageView()
         icon.image = NSImage(systemSymbolName: "waveform.path", accessibilityDescription: nil)?
             .withSymbolConfiguration(.init(pointSize: 40, weight: .medium))
         icon.contentTintColor = .controlAccentColor
-        let title = NSTextField(labelWithString: defaults.bool(forKey: "AudioGuard.signalFailed") ? "오디오 재시작 요청에 실패했어요" : "오디오 자동 복구를 실행했어요")
+        let heading: String
+        if let failed = pending.recoveryFailed {
+            heading = failed ? "오디오 재시작 요청에 실패했어요" : "오디오 자동 복구를 실행했어요"
+        } else {
+            heading = "오디오 장치 조회에 응답이 없었어요"
+        }
+        let title = NSTextField(wrappingLabelWithString: heading)
+        title.alignment = .center
+        title.preferredMaxLayoutWidth = max(200, panel.frame.width - 48)
         title.font = .systemFont(ofSize: 28, weight: .semibold)
         let confirmation = makeButton("확인", #selector(acknowledge))
         confirmation.bezelStyle = .rounded
@@ -388,6 +409,16 @@ final class GuardUI: NSObject, NSMenuDelegate {
         contentStack.orientation = .vertical
         contentStack.alignment = .centerX
         contentStack.spacing = 20
+        if pending.timeout {
+            let message = pending.recoveryFailed == nil
+                ? "자동 재시작은 하지 않았어요."
+                : "다른 시점에도 장치 조회가 지연됐어요. 그때는 재시작하지 않았어요."
+            let detail = NSTextField(wrappingLabelWithString: message)
+            detail.alignment = .center
+            detail.preferredMaxLayoutWidth = title.preferredMaxLayoutWidth
+            detail.font = .systemFont(ofSize: 17)
+            contentStack.addArrangedSubview(detail)
+        }
         if threadID != nil {
             let conversation = makeButton("chatgpt에 요청 보내기!", #selector(openConversation))
             conversation.isEnabled = !openingConversation
@@ -427,14 +458,14 @@ final class GuardUI: NSObject, NSMenuDelegate {
 
     @objc private func acknowledge() {
         pendingGeneration = UUID()
-        defaults.removeObject(forKey: pendingKey)
+        notices.acknowledge()
         connectionError = ""
         panel.orderOut(nil)
     }
 
     @objc private func openConversation() {
         guard !openingConversation, let threadID,
-              defaults.object(forKey: pendingKey) is Date else { return }
+              !notices.pending().isEmpty else { return }
         openingConversation = true
         let generation = pendingGeneration
         displayPending()

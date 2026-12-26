@@ -41,7 +41,6 @@ private final class Coordinator: NSObject, NSApplicationDelegate {
     private var helperIssue = ""
     private var daemonManaged: Bool { phase == .ready }
     private var canCancel = false
-    private var warningToken = ""
     private var status = "감시를 시작하는 중"
     private var operationError = ""
     private var local = Detector()
@@ -234,7 +233,8 @@ private final class Coordinator: NSObject, NSApplicationDelegate {
             return
         }
         hadLease = true
-        service.heartbeat(automatic: !paused && automatic, diagnostic: diagnostic, generation: current.uuidString) {
+        let automaticEnabled = !paused && automatic
+        service.heartbeat(automatic: automaticEnabled, diagnostic: diagnostic, generation: current.uuidString) {
             [weak self] status, incident, warning, canCancel, verifying in
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.connectionID == id, self.request == token,
@@ -252,10 +252,7 @@ private final class Coordinator: NSObject, NSApplicationDelegate {
                     self.ui?.presentRecovery(failed: incident.hasPrefix("failed:"))
                     self.defaults.set(incident, forKey: Preference.incident)
                 }
-                if !warning.isEmpty, warning != self.warningToken {
-                    self.warningToken = warning
-                    self.ui?.alert(status)
-                }
+                self.ui?.presentHelperWarning(token: warning, status: status, automaticEnabled: automaticEnabled)
                 if verifying, status.isEmpty { self.status = "복구 확인 중" }
                 self.refresh()
             }
@@ -378,7 +375,7 @@ private final class Coordinator: NSObject, NSApplicationDelegate {
             ui?.alert(status)
         case .notify:
             status = "감지 전용 · 오디오 장치 조회가 연속으로 지연됐어요"
-            ui?.alert(status)
+            ui?.presentTimeout()
         default:
             switch result {
             case .devices(let count):
