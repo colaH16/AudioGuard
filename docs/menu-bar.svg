@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 28 28" width="96" height="96">
+  <title>AudioGuard</title>
+  <!-- Monochrome web version of the normal menu bar waveform. -->
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M4 14h3l2-7 3 14 4-16 3 17 2-8h3" stroke="#fff" stroke-width="3.4"/>
+    <path d="M4 14h3l2-7 3 14 4-16 3 17 2-8h3" stroke="#171717" stroke-width="1.8"/>
+  </g>
+</svg>

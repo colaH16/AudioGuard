@@ -1,3 +1,5 @@
+<a href="https://dev.cola16.app/#audioguard"><img src="docs/menu-bar.svg" width="96" height="96" alt="AudioGuard"></a>
+
 # AudioGuard
 
 macOS 메뉴 막대에서 오디오 장치 목록이 응답하는지 확인합니다. 프로세스가 살아 있어도 장치 조회가 멈출 수 있습니다. 조회가 정상으로 돌아와도 스피커 출력과 통화 복귀는 별도로 확인해야 합니다.
