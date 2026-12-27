@@ -2,6 +2,8 @@
 
 macOS 메뉴 막대에서 오디오 장치 목록이 응답하는지 확인합니다. 프로세스가 살아 있어도 장치 조회가 멈출 수 있습니다. 조회가 정상으로 돌아와도 스피커 출력과 통화 복귀는 별도로 확인해야 합니다.
 
+[AudioGuard 소개 · cola16](https://dev.cola16.app/#audioguard)
+
 ## v0.1.0 · 빌드 6
 
 Apple Silicon과 macOS 14 이상을 대상으로 합니다. [개인 탭 시험판 빌드 6](https://github.com/colaH16/AudioGuard/releases/tag/v0.1.0-dev.6)에서는 일시 중지나 감지 전용으로 운용할 때도 장치 조회 무응답을 화면 절반 크기로 알립니다. 빌드 1에서 관리 도우미를 등록했다면 교체 전에 기존 앱에서 먼저 등록을 해제하세요.
